@@ -1,5 +1,6 @@
 FROM node:22-alpine AS base
-RUN apk add --no-cache curl
+RUN apk upgrade --no-cache \
+    && apk add --no-cache curl
 WORKDIR /app
 
 COPY package*.json ./
