@@ -35,6 +35,9 @@ spec:
         - name: ReverseProxy__Clusters__{{ $component }}__Destinations__d1__Address
           value: http://{{ include "relativa.componentName" (list $ $component) }}:{{ (index $.Values $component).service.port }}/
         {{- end }}
+        {{- with .Values.gateway.env }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       resources:
         {{- toYaml .Values.gateway.resources | nindent 8 }}
       readinessProbe:
