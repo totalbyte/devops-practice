@@ -5,19 +5,26 @@ using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.IdentityModel.Tokens;
 
+using Prometheus;
+
 using Relativa.Gateway.Middleware;
 using Relativa.Gateway.OpenApi;
 
 using Scalar.AspNetCore;
 
 using Serilog;
+using Serilog.Events;
+using Serilog.Templates;
 
 using Yarp.ReverseProxy.Transforms;
 
 Log.Logger = new LoggerConfiguration()
     .MinimumLevel.Information()
-    .MinimumLevel.Override("Microsoft.AspNetCore", Serilog.Events.LogEventLevel.Warning)
-    .WriteTo.Console()
+    .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+    .Enrich.WithProperty("Version", Environment.GetEnvironmentVariable("APP_VERSION") ?? "dev")
+    .WriteTo.Console(new ExpressionTemplate(
+        "{ {time: @t, level: @l, msg: @m, method: RequestMethod, route: Route, status: StatusCode, " +
+        "duration_ms: Round(Elapsed, 1), version: Version, source: SourceContext, exception: @x} }\n"))
     .WriteTo.File("logs/gateway-.log", rollingInterval: RollingInterval.Day)
     .CreateLogger();
 
@@ -149,8 +156,34 @@ try
 
     app.UseForwardedHeaders();
     app.UseExceptionHandler();
-    app.UseSerilogRequestLogging();
+    app.UseSerilogRequestLogging(options =>
+    {
+        options.GetLevel = (context, _, exception) =>
+            IsInfrastructurePath(context.Request.Path) ? LogEventLevel.Verbose
+            : exception is not null || context.Response.StatusCode >= 500 ? LogEventLevel.Error
+            : LogEventLevel.Information;
+        options.EnrichDiagnosticContext = (diagnostic, context) =>
+            diagnostic.Set("Route", RouteTemplate(context));
+    });
+    app.UseWhen(context => !IsInfrastructurePath(context.Request.Path), branch => branch.UseHttpMetrics());
     app.UseCors();
+
+    var failRate = config.GetValue<double>("FAIL_RATE");
+    if (failRate > 0)
+    {
+        Log.Warning("FAIL_RATE is {FailRate}: that share of requests gets an injected 500", failRate);
+        app.Use(async (context, next) =>
+        {
+            if (!IsInfrastructurePath(context.Request.Path) && Random.Shared.NextDouble() < failRate)
+            {
+                context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+                await context.Response.WriteAsJsonAsync(new { error = "injected failure" });
+                return;
+            }
+
+            await next(context);
+        });
+    }
 
     app.MapOpenApi();
     app.MapAggregatedOpenApi();
@@ -175,9 +208,16 @@ try
     app.UseAuthentication();
     app.UseAuthorization();
 
+    app.MapMetrics();
     app.MapReverseProxy().RequireAuthorization();
 
     app.Run();
+
+    static bool IsInfrastructurePath(PathString path) =>
+        path.StartsWithSegments("/health") || path.StartsWithSegments("/metrics");
+
+    static string RouteTemplate(HttpContext context) =>
+        (context.GetEndpoint() as RouteEndpoint)?.RoutePattern.RawText ?? "unmatched";
 }
 catch (Exception ex)
 {
