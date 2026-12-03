@@ -46,6 +46,11 @@ ingress:
 
 progressDeadlineSeconds: null
 
+metrics:
+  enabled: false
+  path: /metrics
+  interval: 15s
+
 initImages:
   kubectl:
     repository: registry.k8s.io/kubectl
@@ -85,6 +90,7 @@ gateway:
   service:
     type: ClusterIP
     port: 8080
+  env: []
   resources:
     requests:
       cpu: 25m
