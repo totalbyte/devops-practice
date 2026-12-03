@@ -1,6 +1,6 @@
 # Microservices -- Service Catalog
 
-> **Last verified:** 2026-10-07 (Gateway: anonymous `GET /version` — release version + instance/pod name.)
+> **Last verified:** 2026-12-03 (Gateway: `GET /metrics`, JSON logs to stdout, `FAIL_RATE` fault injection.) Earlier: 2026-10-07 (Gateway: anonymous `GET /version` — release version + instance/pod name.)
 
 > **Maintenance obligation:** If you add, remove, or change any endpoint or service, update this file and its "Last verified" date before finishing your task. If you add or remove an entire service, also update [DOCKER-SETUP.md](DOCKER-SETUP.md) and [PROJECT-OVERVIEW.md](PROJECT-OVERVIEW.md). See [AI-GUIDES-INDEX.md](../../AI-GUIDES-INDEX.md) for the full update matrix.
 
@@ -35,6 +35,7 @@
 |---|---|---|---|
 | GET | `/health` | None | Returns `{"status":"ok","service":"relativa-gateway"}` |
 | GET | `/version` | None | Returns `{"service":"relativa-gateway","version":"<APP_VERSION>","instance":"<hostname>"}`. `version` is baked in at image build (`dev` locally); `instance` is the container hostname = pod name in Kubernetes, used to show load balancing across replicas and rolling updates. |
+| GET | `/metrics` | None | Prometheus text format from `prometheus-net.AspNetCore` (`UseHttpMetrics` + `MapMetrics`): `http_requests_received_total` and the histogram `http_request_duration_seconds`, labels `code`, `method`, `endpoint` (route template such as `/version` or `/core/{**remainder}`, never the raw path; empty for unmatched paths) plus empty `controller` / `action`, and the default .NET process metrics. `/health` and `/metrics` themselves are not counted. Scraped by the chart's `ServiceMonitor` (Lab 7). |
 | GET | `/scalar/v1` | None | Scalar interactive API docs (uses merged `GET /openapi/aggregated.json`, including ML `POST /ml/api/ml/recalculate/` and `POST /ml/api/ml/score/batch`, plus the Gateway's own anonymous `GET /health` and `GET /version` under the *Gateway* tag) |
 | GET | `/openapi/v1.json` | None | Raw OpenAPI spec |
 | GET | `/openapi/aggregated.json` | None | Merged Auth + Core + Audit + manual ML + Gateway (`/health`, `/version`) paths for Scalar |
@@ -60,11 +61,16 @@
 
 YARP routing with global `.RequireAuthorization()`, JWT Bearer validation (issuer, audience, signing key, lifetime), and gateway-owned CORS all working. Gateway CORS is configured via `Cors:Origins` (allowlist + credentials by default) with optional local dev override `Cors:AllowAnyOriginForDev=true` (wildcard origin without credentials). Auth routes are split: `/login` and `/register` are anonymous, `/me` requires JWT.
 
+**Logs:** Serilog writes one JSON object per line to stdout (`ExpressionTemplate`): `time`, `level` (`Information` / `Warning` / `Error`), `msg`, `version` (`APP_VERSION`), `source`, and for the request log line also `method`, `route` (same template as the `endpoint` metric label, `unmatched` if none), `status`, `duration_ms`. A response ≥ 500 is logged at `Error`; `/health` and `/metrics` are not logged. The file sink `logs/gateway-.log` keeps the plain text format.
+
+**Fault injection:** `FAIL_RATE` (0..1, default 0) answers that share of requests with `500 {"error":"injected failure"}` before routing to the endpoint or proxy; `/health` and `/metrics` are never failed, so probes and scraping keep working. The injected 500s are counted and logged like real ones. Used in Lab 7 to make a release fail the Argo Rollouts analysis.
+
 **Identity forwarding:** a YARP request transform runs on every proxied request. It unconditionally removes any incoming `X-User-Id` / `X-User-Email` (so clients cannot spoof identity), then, if the request is authenticated, re-adds them from the validated `ClaimsPrincipal` (`sub` → `X-User-Id`, `email` → `X-User-Email`). **Core** trusts these headers and does **not** parse JWTs. The **Audit** service validates JWTs independently (same issuer/audience/key as Gateway) and resolves the caller from `sub` or `X-User-Id`. Graph/ML may follow either pattern.
 
 ### Key Files
 
-- `Gateway/src/Relativa.Gateway/Program.cs` -- service wiring, JWT config, YARP setup
+- `Gateway/src/Relativa.Gateway/Program.cs` -- service wiring, JWT config, YARP setup, metrics, JSON log template, `FAIL_RATE`
+- `Gateway/tests/Relativa.Gateway.Tests/GatewayObservabilityTests.cs` -- metric labels, skipped paths, `FAIL_RATE`
 - `Gateway/src/Relativa.Gateway/appsettings.json` -- YARP routes and clusters, JWT settings
 - `Gateway/src/Relativa.Gateway/Middleware/GlobalExceptionHandler.cs`
 

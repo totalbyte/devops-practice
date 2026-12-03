@@ -1,6 +1,6 @@
 # GitOps -- Argo CD and the `relativa-gitops` Repository
 
-> **Last verified:** 2026-11-19 (Lab 6 demo: dashboard URL with the namespace, revision renumbering on revert.) Earlier: 2026-11-19 (Lab 6: Argo Rollouts controller as an Application from `argocd-apps/`, gateway as a canary `Rollout`, `retry` on `relativa`, chart 0.3.0, images `1.3.0` / `1.4.0`; the demo commands are in [ROLLOUTS-LAB6.md](../runbooks/ROLLOUTS-LAB6.md).) Earlier: 2026-10-28 (Initial GitOps setup: Argo CD v3.5.6 on minikube, App of Apps from `totalbyte/relativa-gitops`, chart 0.2.0, images `1.1.0` → `1.2.0`.)
+> **Last verified:** 2026-12-03 (Lab 7: monitoring stack `kps` / `loki` / `alloy` from `argocd-apps/`, Secret `grafana-admin`, minikube 4 CPU / 8 GB, chart 0.4.0 with the gateway `ServiceMonitor`, gateway `1.5.0`; commands in [OBSERVABILITY-LAB7.md](../runbooks/OBSERVABILITY-LAB7.md).) Earlier: 2026-11-19 (Lab 6 demo: dashboard URL with the namespace, revision renumbering on revert.) Earlier: 2026-11-19 (Lab 6: Argo Rollouts controller as an Application from `argocd-apps/`, gateway as a canary `Rollout`, `retry` on `relativa`, chart 0.3.0, images `1.3.0` / `1.4.0`; the demo commands are in [ROLLOUTS-LAB6.md](../runbooks/ROLLOUTS-LAB6.md).) Earlier: 2026-10-28 (Initial GitOps setup: Argo CD v3.5.6 on minikube, App of Apps from `totalbyte/relativa-gitops`, chart 0.2.0, images `1.1.0` → `1.2.0`.)
 
 > **Maintenance obligation:** If you change the Argo CD setup -- the `Application` objects, `values-minikube.yaml`, the sync policy, the Argo CD version -- or anything under `helm/relativa/` that the GitOps copy must follow, update this file and its "Last verified" date, and [GITOPS-LAB5.md](../runbooks/GITOPS-LAB5.md) if demo commands change. See [AI-GUIDES-INDEX.md](../../AI-GUIDES-INDEX.md) for the full update matrix.
 
@@ -57,6 +57,9 @@ relativa-gitops/
 ├── bootstrap/root.yaml          # Application "root": path argocd-apps, automated prune + selfHeal
 ├── argocd-apps/relativa.yaml    # Application "relativa": the chart, values-minikube.yaml, ns antoniuk
 ├── argocd-apps/argo-rollouts.yaml # Application "argo-rollouts": Helm chart from argo-helm, ns argo-rollouts
+├── argocd-apps/kps.yaml         # Application "kps": kube-prometheus-stack (Prometheus, Alertmanager, Grafana), ns monitoring
+├── argocd-apps/loki.yaml        # Application "loki": Loki, one process, filesystem storage, ns monitoring
+├── argocd-apps/alloy.yaml       # Application "alloy": Grafana Alloy, pod logs → Loki, ns monitoring
 └── charts/relativa/             # copy of helm/relativa (identical files)
     └── values-minikube.yaml     # the only file that exists only here
 ```
@@ -66,6 +69,9 @@ relativa-gitops/
 | `root` | `argocd-apps` (plain YAML) | `argocd` | automated, `prune`, `selfHeal` -- a pushed change to `relativa.yaml` is applied without a Refresh of `relativa` |
 | `relativa` | `charts/relativa`, `helm.valueFiles: [values-minikube.yaml]` (relative to the chart path), `helm.skipTests: true` | `antoniuk`, `CreateNamespace=true` | automated, `prune`; `selfHeal: true` is added in Lab 5 step 6a; `retry` (5 attempts, 10 s × 2 up to 3 min) since Lab 6 |
 | `argo-rollouts` | Helm chart `argo-rollouts` 2.43.12 (controller v1.10.2) from `https://argoproj.github.io/argo-helm`, `controller.replicas: 1` | `argo-rollouts`, `CreateNamespace=true` | automated, `prune`, `selfHeal`; `sync-wave: "-1"` |
+| `kps` | Helm chart `kube-prometheus-stack` 94.4.0 from `https://prometheus-community.github.io/helm-charts` | `monitoring`, `CreateNamespace=true`, `ServerSideApply=true` | automated, `prune`, `selfHeal`; `sync-wave: "-1"` |
+| `loki` | Helm chart `loki` 21.6.4 (Loki 3.7) from `https://grafana-community.github.io/helm-charts` | `monitoring`, `CreateNamespace=true` | automated, `prune`, `selfHeal`; `sync-wave: "-1"` |
+| `alloy` | Helm chart `alloy` 1.16.0 from `https://grafana.github.io/helm-charts` | `monitoring`, `CreateNamespace=true` | automated, `prune`, `selfHeal` |
 
 - The `Application` name is the Helm release name, so object names are `relativa-*` exactly as with `helm install relativa`.
 - `relativa` carries the `resources-finalizer.argocd.argoproj.io` finalizer: deleting the Application (or removing its file, which `root` prunes) deletes its workloads too.
@@ -108,6 +114,13 @@ kubectl create namespace antoniuk
 kubectl -n antoniuk create secret generic relativa-secrets --from-literal=DB_PASS=... --from-literal=RABBITMQ_PASS=... --from-literal=JWT_SECRET=...
 ```
 
+Lab 7 adds a second one, the Grafana admin login, read by the `kps` chart through `grafana.admin.existingSecret`. The Grafana chart would otherwise generate a random password on every render, and Argo CD renders on every sync:
+
+```powershell
+kubectl create namespace monitoring
+kubectl -n monitoring create secret generic grafana-admin --from-literal=admin-user=admin --from-literal=admin-password=...
+```
+
 Changing a password later means changing the Secret by hand and restarting the pods; PostgreSQL and RabbitMQ keep the password from their first initialisation (see [HELM.md](HELM.md) → "Checksums only where they help"). Sealed Secrets / SOPS / External Secrets would move this into Git; not used.
 
 ---
@@ -119,6 +132,8 @@ Changing a password later means changing the Secret by hand and restarting the p
 | Argo CD UI / CLI | `kubectl -n argocd port-forward svc/argocd-server 8443:443` | https://localhost:8443 (self-signed), `argocd login localhost:8443 --username admin --insecure` |
 | Argo Rollouts dashboard | `kubectl argo rollouts dashboard` (the plugin serves it locally, no port-forward) | http://localhost:3100/rollouts/rollout/antoniuk/relativa-gateway -- the start page uses the kubeconfig namespace (`default`) and stays at "Loading…" |
 | Gateway | `kubectl -n antoniuk port-forward svc/relativa-gateway 8080:8080` | http://localhost:8080/version |
+| Grafana | `kubectl -n monitoring port-forward svc/kps-grafana 3001:80` | http://localhost:3001, `admin` / the password from `grafana-admin` (3001, because 3000 is the client) |
+| Prometheus | `kubectl -n monitoring port-forward svc/kps-prometheus 9090:9090` | http://localhost:9090 (Status → Targets, Graph) |
 | Client | `kubectl -n antoniuk port-forward svc/relativa-client 3000:3000` | http://localhost:3000 (`Relativa v<version>` in the sidebar after login, `v<version>` in the login footer) |
 
 Argo CD is **not** forwarded to 8080 (the upstream getting-started guide does that): the SPA calls the gateway at `http://localhost:8080` (`config.urls.gateway`) and the gateway allows CORS only from `http://localhost:3000`, so those two ports are fixed.
@@ -175,6 +190,28 @@ gateway:
 | `kubectl argo rollouts abort` | `Synced` / `Degraded` | canary ReplicaSet scaled to 0, all pods back on the stable revision |
 
 `promote` and `abort` change only the Rollout `status`, never the `spec`, so the live manifest still equals Git: `Synced` throughout, and `selfHeal` has nothing to undo. After `abort`, Git still names the new tag while the cluster deliberately runs the old one, so the Rollout reports `Degraded` (`RolloutAborted`). The release is finished through Git: `git revert` of the tag commit puts the stable template back into `spec`, the Rollout recognises its own stable ReplicaSet (it only gets the next revision number) and is `Healthy` within seconds, without restarting a pod. `kubectl argo rollouts retry rollout` would instead restart the same release from step 1.
+
+---
+
+## Observability (Lab 7)
+
+### Monitoring stack from Git
+
+Three more Applications in `argocd-apps/`, one per chart, all into namespace `monitoring`, values inline (`valuesObject`), chart versions pinned:
+
+- **`kps`** -- kube-prometheus-stack. `fullnameOverride: kps` gives short Service names (`kps-prometheus`, `kps-grafana`, `kps-alertmanager`). `ServerSideApply=true` is required: its CRDs exceed the annotation size limit of client-side apply. The `*SelectorNilUsesHelmValues: false` settings make Prometheus pick up every `ServiceMonitor`, `PodMonitor` and `PrometheusRule` in the cluster, not only those labelled `release: kps`. etcd, controller-manager, scheduler and kube-proxy scraping is off (minikube does not expose them), so is the admission webhook with its TLS Jobs. Grafana gets the admin login from Secret `grafana-admin`, its dashboard sidecar searches ConfigMaps labelled `grafana_dashboard` in all namespaces, and Loki is an extra data source (`uid: loki`, `http://loki-gateway.monitoring`).
+- **`loki`** -- `deploymentMode: SingleBinary` (one StatefulSet `loki-0`), filesystem storage, TSDB schema v13, no caches, canary or tests. Chart 21.x from `grafana-community` (the chart moved there in March 2026) no longer has a `minio` key, and its values schema rejects it. The `loki-gateway` nginx Service on port 80 is what Grafana and Alloy talk to.
+- **`alloy`** -- one Deployment replica that discovers all pods through the Kubernetes API and tails their logs (`loki.source.kubernetes`), labelling streams `namespace`, `pod` and `app` (from `app.kubernetes.io/name`, which is `relativa` for every app pod -- filter the gateway with `pod=~"relativa-gateway.*"`).
+
+`kps` and `loki` carry `sync-wave: "-1"`. Like Argo Rollouts, the stack was committed and `Healthy` before the chart got its `ServiceMonitor`, because that kind exists only after `kps` installed the CRDs.
+
+### Cluster size
+
+The stack needs a bigger minikube: with 6 GB the node container sat at its memory limit (5.99 of 6 GiB), the kernel kept dropping page cache and the API server stopped answering (`TLS handshake timeout`, port-forwards dead) although every pod was `Running`. The cluster was recreated with `--cpus=4 --memory=8192`; Docker Desktop's WSL 2 VM had only 8 GB (half the host RAM by default), so `%USERPROFILE%\.wslconfig` sets `memory=10GB`. All state came back from Git; only the two Secrets were created again (with new passwords, the PostgreSQL volume was new too). Steady state with everything synced: ~6.6 of 8 GiB. `minikube delete` once left the old `minikube` Docker volume behind, and the next `start` reused its kubelet files and failed (`bootstrap-kubelet.conf: no such file`); check `docker volume ls` after a delete.
+
+### Gateway metrics
+
+Gateway `1.5.0` exposes `/metrics` and writes JSON logs ([MICROSERVICES.md](MICROSERVICES.md) → Gateway). `values-minikube.yaml` sets `metrics.enabled: true`, so the chart renders a `ServiceMonitor` for `relativa-gateway`; Prometheus scrapes all five pods (target `serviceMonitor/antoniuk/relativa-gateway/0`). Metric names are those of `prometheus-net`: `http_requests_received_total{code,method,endpoint}` and `http_request_duration_seconds_bucket`.
 
 ---
 
